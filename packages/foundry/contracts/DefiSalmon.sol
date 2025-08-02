@@ -107,16 +107,39 @@ contract DefiSalmon {
         nftOwner[tokenId] = msg.sender;
     }
     
-    function withdraw(address token, uint256 amount) external {
-        require(token == WETH || token == USDT, "Invalid token");
-        require(userDeposits[msg.sender][token] >= amount, "Insufficient balance");
-        userDeposits[msg.sender][token] -= amount;
-        IERC20(token).transfer(msg.sender, amount);
+    function borrow(uint256 amount) external {
+        uint256 collateralValue = getCollateralValue(msg.sender);
+        require(collateralValue > 0, "No collateral deposited");
+        require(amount > 0, "Borrow amount must be > 0");
+        
+        // Check if this borrow would exceed 80% LTV (liquidation threshold)
+        uint256 newDebt = userBorrows[msg.sender] + amount;
+        require(newDebt * 100 <= collateralValue * 75, "Exceeds maximum LTV (75%)");
+        
+        userBorrows[msg.sender] = newDebt;
     }
     
-    function borrow(uint256 amount) external {
-        require(getCollateralValue(msg.sender) > 0, "No collateral");
-        userBorrows[msg.sender] += amount;
+    function repay(uint256 amount) external {
+        require(amount > 0, "Repay amount must be > 0");
+        require(userBorrows[msg.sender] >= amount, "Repay amount exceeds debt");
+        userBorrows[msg.sender] -= amount;
+    }
+    
+    function withdraw(address token, uint256 amount) external {
+        require(token == WETH || token == USDT, "Invalid token");
+        require(amount > 0, "Withdraw amount must be > 0");
+        require(userDeposits[msg.sender][token] >= amount, "Insufficient balance");
+        
+        // Check if withdrawal would cause liquidation
+        userDeposits[msg.sender][token] -= amount;
+        uint256 collateralValue = getCollateralValue(msg.sender);
+        uint256 debt = userBorrows[msg.sender];
+        
+        if (debt > 0) {
+            require(debt * 100 <= collateralValue * 75, "Withdrawal would cause liquidation");
+        }
+        
+        IERC20(token).transfer(msg.sender, amount);
     }
     
     function getCollateralValue(address user) public view returns (uint256) {
@@ -138,46 +161,49 @@ contract DefiSalmon {
         (,, address token0, address token1,, int24 tickLower, int24 tickUpper, uint128 liquidity,,, uint128 tokensOwed0, uint128 tokensOwed1) = 
             INonfungiblePositionManager(POSITION_MANAGER).positions(tokenId);
         
-        uint256 currentTick = getCurrentTick();
+        // Get current price from the pool directly
+        (, int24 currentTick,,,,,) = IUniswapV3Pool(WETH_USDT_POOL).slot0();
         (uint256 amount0, uint256 amount1) = getTokenAmounts(liquidity, tickLower, tickUpper, currentTick);
         
+        // Convert to USD value - determine which token is WETH
         uint256 ethPrice = getETHPrice();
-        uint256 totalValue = (amount0 + tokensOwed0) * ethPrice / 1e8 + (amount1 + tokensOwed1) / 1e6;
+        uint256 totalValue;
+        
+        if (token0 == WETH) {
+            // token0 = WETH, token1 = USDT
+            totalValue = ((amount0 + tokensOwed0) * ethPrice) / 1e8 + (amount1 + tokensOwed1) / 1e6;
+        } else {
+            // token0 = USDT, token1 = WETH  
+            totalValue = (amount0 + tokensOwed0) / 1e6 + ((amount1 + tokensOwed1) * ethPrice) / 1e8;
+        }
         
         return totalValue;
     }
     
-    function getTokenAmounts(uint128 liquidity, int24 tickLower, int24 tickUpper, uint256 currentTick) internal pure returns (uint256 amount0, uint256 amount1) {
-        if (currentTick < uint256(int256(tickLower))) {
-            // Price below range: 100% token0
-            amount0 = uint256(liquidity) * (getSqrtRatioAtTick(tickUpper) - getSqrtRatioAtTick(tickLower)) / (getSqrtRatioAtTick(tickUpper) * getSqrtRatioAtTick(tickLower));
+    function getTokenAmounts(uint128 liquidity, int24 tickLower, int24 tickUpper, int24 currentTick) internal pure returns (uint256 amount0, uint256 amount1) {
+        if (currentTick < tickLower) {
+            // Price below range: 100% token0 (higher priced token)
+            // Simplified calculation - in production use TickMath.getSqrtRatioAtTick
+            amount0 = uint256(liquidity) * uint256(int256(tickUpper - tickLower)) / 1e12;
             amount1 = 0;
-        } else if (currentTick >= uint256(int256(tickUpper))) {
-            // Price above range: 100% token1
+        } else if (currentTick >= tickUpper) {
+            // Price above range: 100% token1 (lower priced token)
             amount0 = 0;
-            amount1 = uint256(liquidity) * (getSqrtRatioAtTick(tickUpper) - getSqrtRatioAtTick(tickLower));
+            amount1 = uint256(liquidity) * uint256(int256(tickUpper - tickLower)) / 1e6;
         } else {
-            // Price in range: mix of both tokens
-            uint256 sqrtPriceX96 = getSqrtRatioAtTick(int24(int256(currentTick)));
-            amount0 = uint256(liquidity) * (getSqrtRatioAtTick(tickUpper) - sqrtPriceX96) / (sqrtPriceX96 * getSqrtRatioAtTick(tickUpper));
-            amount1 = uint256(liquidity) * (sqrtPriceX96 - getSqrtRatioAtTick(tickLower));
+            // Price in range: approximation of both tokens
+            // This is simplified - real implementation would use complex sqrt price math
+            uint256 ratio = uint256(int256(currentTick - tickLower)) * 1000 / uint256(int256(tickUpper - tickLower));
+            amount0 = (uint256(liquidity) * (1000 - ratio)) / 1e9;
+            amount1 = (uint256(liquidity) * ratio) / 1e3;
         }
     }
     
-    function getCurrentTick() internal view returns (uint256) {
-        // Simplified: convert current ETH price to tick
-        uint256 ethPrice = getETHPrice();
-        return uint256(int256(log2(ethPrice * 1e12))); // Rough approximation
-    }
+    // Remove the unused getCurrentTick function since we get it directly from pool
     
+    // Simplified placeholder - not needed anymore
     function getSqrtRatioAtTick(int24 tick) internal pure returns (uint256) {
-        // Simplified sqrt ratio calculation using integer math
-        // For now, return a basic calculation - in production you'd use proper Uniswap math
-        if (tick >= 0) {
-            return uint256(1 << 96) + (uint256(int256(tick)) * uint256(1 << 96)) / 10000;
-        } else {
-            return uint256(1 << 96) - (uint256(int256(-tick)) * uint256(1 << 96)) / 10000;
-        }
+        return uint256(1 << 96);
     }
     
     function log2(uint256 x) internal pure returns (uint256) {
@@ -192,10 +218,6 @@ contract DefiSalmon {
     function getETHPrice() public view returns (uint256) {
         (, int256 price,,,) = AggregatorV3Interface(ETH_USD_FEED).latestRoundData();
         return uint256(price);
-    }
-    
-    function repay(uint256 amount) external {
-        userBorrows[msg.sender] -= amount;
     }
     
     // --- Liquidation Step 1: Close NFT Position ---
@@ -252,14 +274,28 @@ contract DefiSalmon {
             if (usdtBalance >= debt) {
                 proceeds = usdtBalance - debt;
                 userDeposits[user][USDT] = 0;
+                // Transfer proceeds to liquidator
+                if (proceeds > 0) {
+                    IERC20(USDT).transfer(msg.sender, proceeds);
+                }
             } else {
                 proceeds = 0;
                 userDeposits[user][USDT] = 0;
             }
         } else {
-            proceeds = (wethBalance * getETHPrice()) / 1e8 + (usdtBalance / 1e6);
+            // No debt - give all collateral value to liquidator (shouldn't happen in practice)
+            proceeds = usdtBalance;
+            if (wethBalance > 0) {
+                // Convert WETH to USDT for liquidator
+                uint256 usdtFromWeth = sellWETHForUSDT(wethBalance);
+                proceeds += usdtFromWeth;
+            }
             userDeposits[user][WETH] = 0;
             userDeposits[user][USDT] = 0;
+            // Transfer all proceeds to liquidator
+            if (proceeds > 0) {
+                IERC20(USDT).transfer(msg.sender, proceeds);
+            }
         }
         userBorrows[user] = 0;
         return proceeds;
